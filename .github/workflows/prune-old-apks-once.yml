@@ -1,0 +1,67 @@
+name: One-time approved APK artifact cleanup
+on:
+  push:
+    branches: ['maintenance/prune-old-apks-20261228']
+    paths: ['.github/workflows/prune-old-apks-once.yml']
+permissions:
+  contents: read
+jobs:
+  prune:
+    if: github.repository == 'dezhcode/tts-app' && github.ref == 'refs/heads/maintenance/prune-old-apks-20261228'
+    permissions:
+      actions: write
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      APPLIED_APPROVAL: 'retain-five-per-branch'
+    steps:
+      - name: Retain five latest APK artifacts per branch
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys
+          repo="dezhcode/tts-app"
+          assert os.environ["GITHUB_REPOSITORY"] == repo
+          assert os.environ["GITHUB_REF"] == "refs/heads/maintenance/prune-old-apks-20261228"
+          assert os.environ["APPLIED_APPROVAL"] == "retain-five-per-branch"
+          allowed_ids=set([14563013032,14564890032,14563043048,14510881095,14510911053,14509868026,14508813630,14506272360,14505418978,14506411724,14506631021,14506023857,14504994602,14504674076,14505410947,14505325273,14504248499,14504576958,14504610230,14504306913,14504356551,14504081830,14503880962,14503065908,14502582866,14501879001,14502451602,14502106076,14501426648,14501830076,14501646104,14496687584,14496633380,14497405202,14496837889,14496278680,14496556037,14494559139])
+          match=re.compile(r"(?:Avina-0\.1\.0|cilla-mini-offline-debug-apk)")
+          def list_artifacts():
+              pages=json.loads(subprocess.check_output(["gh","api","--paginate","--slurp",f"repos/{repo}/actions/artifacts?per_page=100"],text=True))
+              return [a for p in pages for a in p["artifacts"]]
+          def eligible(a):
+              run=a.get("workflow_run") or {}
+              return not a.get("expired") and bool(run.get("head_branch")) and bool(match.fullmatch(a["name"]))
+          def group(rows):
+              g={}
+              for a in rows:
+                  if eligible(a):
+                      g.setdefault(a["workflow_run"]["head_branch"],[]).append(a)
+              for arr in g.values():
+                  arr.sort(key=lambda a:(a["created_at"],a["id"]),reverse=True)
+              return g
+          before=list_artifacts()
+          grouped=group(before)
+          protected={a["id"] for arr in grouped.values() for a in arr[:5]}
+          candidates=[a for arr in grouped.values() for a in arr[5:] if a["id"] in allowed_ids]
+          assert not protected.intersection(a["id"] for a in candidates)
+          print("Planned count",len(candidates),"bytes",sum(a["size_in_bytes"] for a in candidates),flush=True)
+          deleted=[]
+          failed=[]
+          for a in candidates:
+              ident=a["id"]
+              p=subprocess.run(["gh","api","--method","DELETE",f"repos/{repo}/actions/artifacts/{ident}"],capture_output=True,text=True)
+              if p.returncode==0:
+                  deleted.append(a)
+                  print("Deleted",ident,a["name"],a["size_in_bytes"],flush=True)
+              else:
+                  failed.append(ident)
+                  print("Failed",ident,p.stderr[:300],flush=True)
+          after=list_artifacts()
+          remaining={a["id"] for a in after}
+          assert protected.issubset(remaining), "A previously protected artifact disappeared"
+          assert not remaining.intersection(a["id"] for a in deleted), "Deletion verification failed"
+          print(json.dumps({"deleted":len(deleted),"bytes":sum(a["size_in_bytes"] for a in deleted),"failed":failed,"retained_by_branch":{b:len(v) for b,v in group(after).items()}}),flush=True)
+          if failed: sys.exit(1)
+          PY
